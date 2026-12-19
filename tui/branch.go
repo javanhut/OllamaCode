@@ -254,6 +254,9 @@ func (m *Model) loadCommand(name string) {
 	m.turnRecords = nil                             // timings belong to the session we just left
 	m.ratedFrom, m.ratedTo, m.turnRating = 0, 0, "" // and so does the turn a rating would have named
 	m.notes.set(s.Notes)
+	if m.todos != nil { // replaced even by an empty list: the old one tracked the old conversation
+		m.todos.set(sessionTodos(s))
+	}
 	m.modelName = s.Model
 	if s.Mode != "" {
 		switch s.Mode {

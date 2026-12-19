@@ -56,7 +56,7 @@ func (m *Model) refreshTranscript() {
 				b.WriteString("\n")
 				// Strip escapes/CR/control chars so pasted content can't
 				// corrupt the terminal layout.
-				b.WriteString(stripControl(msg.Content))
+				b.WriteString(ansi.Wrap(expandTabs(stripControl(msg.Content)), max(m.viewport.Width(), 1), ""))
 				b.WriteString("\n\n")
 				i++
 			case "assistant", "tool":
@@ -117,7 +117,7 @@ func (m *Model) refreshTranscript() {
 	// ... rest of method ...
 	if m.lastError != "" {
 		b.WriteString("\n")
-		b.WriteString(errorStyle.Render(m.lastError))
+		b.WriteString(errorStyle.Render(ansi.Wrap(expandTabs(stripControl(m.lastError)), max(m.viewport.Width(), 1), "")))
 		b.WriteString("\n")
 	}
 
@@ -164,6 +164,13 @@ func (m *Model) cachedTurn(t *assistantTurn, start, next int) string {
 		for _, c := range msg.ToolCalls {
 			h.Write([]byte(c.Function.Name))
 			h.Write(c.Function.Arguments)
+		}
+	}
+	// A call's result can sit outside start:next — behind an advisory, or still
+	// in the pending batch — and must refresh the turn when it lands.
+	for _, seg := range t.segments {
+		if seg.tool != nil {
+			fmt.Fprintf(h, "%t|%s|", seg.tool.hasResult, seg.tool.result)
 		}
 	}
 	key := h.Sum64()
@@ -216,11 +223,22 @@ func (m *Model) collectAssistantTurn(start int) (assistantTurn, int) {
 			if msg.Content != "" {
 				t.segments = append(t.segments, turnSegment{text: msg.Content})
 			}
-			for _, call := range msg.ToolCalls {
+			// Results reach history only when the whole batch is done; until then
+			// read finished ones off the batch, so each call reports as it lands.
+			live := m.pending != nil && len(msg.ToolCalls) > 0 && len(m.pending.results) == len(msg.ToolCalls) &&
+				&msg.ToolCalls[0] == &m.pending.calls[0]
+			for callIdx, call := range msg.ToolCalls {
 				resultIdx := -1
+				crossed := false
 				for j := i + 1; j < len(m.history); j++ {
-					if m.history[j].Role != "tool" && m.history[j].Role != "assistant" {
+					// An advisory can land between a batch and its results. Look past
+					// it, but not into the next reply: those results are its own.
+					if isUserTurn(m.history[j]) || (crossed && m.history[j].Role == "assistant") {
 						break
+					}
+					if m.history[j].Role != "tool" && m.history[j].Role != "assistant" {
+						crossed = true
+						continue
 					}
 					if !consumed[j] && m.history[j].Role == "tool" && m.history[j].ToolName == call.Function.Name {
 						resultIdx = j
@@ -234,6 +252,9 @@ func (m *Model) collectAssistantTurn(start int) (assistantTurn, int) {
 				entry := toolCallEntry{call: call}
 				if resultIdx >= 0 {
 					entry.result = m.history[resultIdx].Content
+					entry.hasResult = true
+				} else if live && m.pending.results[callIdx].Role != "" {
+					entry.result = m.pending.results[callIdx].Content
 					entry.hasResult = true
 				}
 				t.segments = append(t.segments, turnSegment{tool: &entry})
@@ -318,7 +339,7 @@ func (m *Model) writeAssistantTurn(b *strings.Builder, t *assistantTurn, _ bool)
 		}
 	}
 
-	toolWidth := max(m.viewport.Width()-4, 20)
+	toolWidth := max(m.viewport.Width(), 1)
 	for i := 0; i < len(t.segments); i++ {
 		seg := t.segments[i]
 		if seg.tool == nil {
@@ -340,58 +361,66 @@ func (m *Model) writeAssistantTurn(b *strings.Builder, t *assistantTurn, _ bool)
 
 		b.WriteString("\n")
 		if m.expandTools {
-			b.WriteString(mutedStyle.Render(fmt.Sprintf("▾ %d tool call%s (ctrl+t to collapse)",
-				len(group), plural(len(group)))))
-			b.WriteString("\n")
+			summary := fmt.Sprintf("▾ %d tool call%s · ctrl+t to collapse", len(group), plural(len(group)))
+			b.WriteString(mutedStyle.Render(ansi.Wrap(summary, toolWidth, "")) + "\n")
 			for _, s := range group {
-				entry := s.tool
-				if entry.hasResult {
-					// When a mutating tool reports a diff, show it colorized (green
-					// additions / red deletions) below the header instead of a plain
-					// dump — so edits read like any other coding CLI.
-					if summary, diff := splitDiff(entry.result); diff != "" {
-						b.WriteString(m.renderMarkdown(renderCollapsedTool(entry.call, summary, m.cfg.Verbose, toolWidth), true))
-						b.WriteString("\n")
-						b.WriteString(colorizeDiff(diff, m.viewport.Width()-2))
-					} else {
-						b.WriteString(m.renderMarkdown(renderCollapsedTool(entry.call, entry.result, m.cfg.Verbose, toolWidth), true))
-					}
-				} else {
-					b.WriteString(m.renderMarkdown(renderToolCall(entry.call, m.cfg.Verbose, toolWidth), true))
+				entry := *s.tool
+				summary, diff := splitDiff(entry.result)
+				entry.result = summary
+				b.WriteString(renderToolEntry(entry, toolWidth, m.cfg.Verbose))
+				if diff != "" {
+					b.WriteString("\n" + colorizeDiff(diff, toolWidth))
 				}
 				b.WriteString("\n")
 			}
 		} else {
-			names := make([]string, 0, len(group))
+			failed := 0
 			for _, s := range group {
-				names = append(names, s.tool.call.Function.Name)
+				if s.tool.hasResult && !tools.ToolResultOK(s.tool.result) {
+					failed++
+				}
 			}
-			summary := fmt.Sprintf("▸ %d tool call%s — %s · ctrl+t to expand",
-				len(group), plural(len(group)), strings.Join(uniqueNames(names), ", "))
-			b.WriteString(mutedStyle.Render(summary))
+			summary := fmt.Sprintf("▸ %d tool call%s", len(group), plural(len(group)))
+			if failed > 0 {
+				summary += fmt.Sprintf(" · %d failed", failed)
+			}
+			b.WriteString(mutedStyle.Render(ansi.Wrap(summary+" · ctrl+t to expand", toolWidth, "")))
 			b.WriteString("\n")
-			// Even when tool calls are collapsed, always surface file diffs so the
-			// user sees the changes the agent made — like any other coding CLI.
-			for _, s := range group {
-				entry := s.tool
-				if _, diff := splitDiff(entry.result); diff != "" {
-					b.WriteString(mutedStyle.Render("  ✎ " + entry.call.Function.Name))
-					b.WriteString("\n")
-					b.WriteString(colorizeDiff(diff, m.viewport.Width()-2))
-					b.WriteString("\n")
+			// A long run keeps its latest calls; earlier ones show only if they
+			// failed or changed a file, since those are never noise.
+			const recent = 8
+			skipped := 0
+			flush := func() {
+				if skipped > 0 {
+					b.WriteString(mutedStyle.Render(ansi.Truncate(fmt.Sprintf("  ⋯ %d more completed", skipped), toolWidth, "…")) + "\n")
+					skipped = 0
+				}
+			}
+			for k, s := range group {
+				_, diff := splitDiff(s.tool.result)
+				ok := s.tool.hasResult && tools.ToolResultOK(s.tool.result)
+				if k < len(group)-recent && ok && diff == "" {
+					skipped++
+					continue
+				}
+				flush()
+				b.WriteString(renderToolRow(*s.tool, toolWidth) + "\n")
+				if diff != "" {
+					b.WriteString(colorizeDiff(diff, toolWidth) + "\n")
 				}
 			}
 		}
 	}
 
 	if t.streaming && m.pending != nil && m.pending.done < len(m.pending.calls) {
-		b.WriteString(m.spinner.View())
+		progress := m.spinner.View()
 		label := m.currentToolLabel()
 		if label != "" {
-			b.WriteString(mutedStyle.Render(fmt.Sprintf(" running %s… (%d/%d)%s", label, m.pending.done, len(m.pending.calls), m.elapsedSuffix())))
+			progress += fmt.Sprintf(" running %s… (%d/%d)%s", label, m.pending.done, len(m.pending.calls), m.elapsedSuffix())
 		} else {
-			b.WriteString(mutedStyle.Render(" working…" + m.elapsedSuffix()))
+			progress += " working…" + m.elapsedSuffix()
 		}
+		b.WriteString(mutedStyle.Render(ansi.Wrap(progress, toolWidth, "")))
 		b.WriteString("\n")
 	}
 	if t.streaming && m.verifying {

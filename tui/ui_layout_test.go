@@ -296,3 +296,22 @@ func TestRefreshKeepsTranscriptPinnedToBottom(t *testing.T) {
 		t.Fatalf("refresh yanked a scrolled-up transcript to offset %d", m.viewport.YOffset())
 	}
 }
+
+func TestEmptyGuideFitsWithAndWithoutSidebar(t *testing.T) {
+	m := newSized(t)
+	for _, w := range []int{24, 40, 60, 80, 120} {
+		m.Update(tea.WindowSizeMsg{Width: w, Height: 24})
+		guide := m.emptyState()
+		if lipgloss.Width(guide) > m.viewport.Width() {
+			t.Errorf("width %d: guide overflows: %s", w, guide)
+		}
+		for _, key := range []string{"/model", "@file", "shift+tab", "/help"} {
+			if !strings.Contains(guide, key) {
+				t.Errorf("width %d missing %s", w, key)
+			}
+		}
+		if w == 120 && !strings.Contains(guide, "(ᴥ)") {
+			t.Error("missing llama on wide layout")
+		}
+	}
+}

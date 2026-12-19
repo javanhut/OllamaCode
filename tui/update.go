@@ -124,6 +124,7 @@ func (m *Model) promptState(s state) {
 		m.deferredPrompt = s
 		return
 	}
+	m.modalTop = 0
 	m.state = s
 }
 
@@ -141,6 +142,7 @@ func (m *Model) resumeDeferredPrompt() {
 	if s == statePermission && m.pending == nil {
 		return
 	}
+	m.modalTop = 0
 	m.state = s
 }
 
@@ -445,6 +447,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.state = stateChat
 				m.input.Focus()
 			}
+			m.scrollModal(msg.String())
 			return m, nil
 		case statePermission:
 			return m.updatePermission(msg)

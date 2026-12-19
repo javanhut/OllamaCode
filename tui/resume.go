@@ -82,6 +82,22 @@ func (m *Model) autosaveSession() {
 	_ = session.SaveTo(autosavePath(), s)
 }
 
+// sessionTodos converts a saved checklist back, reading an unknown status as
+// pending.
+func sessionTodos(s *session.Session) []todoItem {
+	items := make([]todoItem, 0, len(s.Todos))
+	for _, t := range s.Todos {
+		it := todoItem{Content: t.Content, Status: todoStatus(t.Status)}
+		switch it.Status {
+		case todoPending, todoInProgress, todoCompleted:
+		default:
+			it.Status = todoPending
+		}
+		items = append(items, it)
+	}
+	return items
+}
+
 // restoreSession populates m from the auto-save (id == "") or a named session
 // written by /save, then reloads the on-disk checkpoint stack so /undo reaches
 // across the restart. Nothing to resume is not an error: it leaves m fresh and
@@ -121,17 +137,7 @@ func (m *Model) restoreSession(id string) {
 		m.notes.set(s.Notes)
 	}
 	if m.todos != nil && len(s.Todos) > 0 {
-		items := make([]todoItem, 0, len(s.Todos))
-		for _, t := range s.Todos {
-			it := todoItem{Content: t.Content, Status: todoStatus(t.Status)}
-			switch it.Status {
-			case todoPending, todoInProgress, todoCompleted:
-			default:
-				it.Status = todoPending
-			}
-			items = append(items, it)
-		}
-		m.todos.set(items)
+		m.todos.set(sessionTodos(s))
 	}
 	if mode, ok := parseMode(s.Mode); ok {
 		m.mode = mode

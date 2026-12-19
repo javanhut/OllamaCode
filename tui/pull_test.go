@@ -57,7 +57,7 @@ func TestRenderProgressBar(t *testing.T) {
 	if !strings.Contains(out, "50%") {
 		t.Errorf("expected 50%% in %q", out)
 	}
-	if !strings.Contains(out, "#") || !strings.Contains(out, "-") {
+	if !strings.Contains(out, "━") || !strings.Contains(out, "─") {
 		t.Errorf("expected a partially filled bar, got %q", out)
 	}
 

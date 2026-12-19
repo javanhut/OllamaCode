@@ -91,7 +91,11 @@ var (
 
 const (
 	minInputLines = 1
-	maxInputLines = 20
+	maxInputLines = 20 // visible rows of the draft; past them it scrolls
+	// maxDraftRows is out of reach on purpose. Left at zero, the textarea reads
+	// MaxHeight as a limit on content too and ignores newlines once it's hit; a
+	// low value makes it trim big pastes line by line, which is quadratic.
+	maxDraftRows = 1 << 20
 )
 
 // appVersion is stamped at build time via
@@ -564,6 +568,7 @@ type Model struct {
 	slashVisible     bool
 	slashSuggestions []string
 	slashSelected    int
+	modalTop         int // first visible row of a modal body that has no cursor
 	jobsCursor       int // highlighted row in the /jobs modal
 
 	// @file mentions: mentionBlock is the current turn's expanded attachments,
@@ -727,6 +732,7 @@ func New() *Model {
 	ta.DynamicHeight = true
 	ta.MinHeight = minInputLines
 	ta.MaxHeight = maxInputLines
+	ta.MaxContentHeight = maxDraftRows
 	ta.SetHeight(minInputLines)
 	styles := ta.Styles()
 	inputBg := panelColor
@@ -912,6 +918,9 @@ func (m *Model) layout() {
 	// Size the textarea BEFORE measuring the band: inputView() renders the
 	// textarea, so measuring first would size the viewport from the previous
 	// frame's wrap and leave a stale row behind when the input shrinks.
+	// A long draft may take most of a short screen but never push the rest off it:
+	// 5 = header (2), narrow status line (1), and two rows of transcript.
+	m.input.MaxHeight = clamp(m.height-5, minInputLines, maxInputLines)
 	m.input.SetWidth(max(1, m.width-lipgloss.Width(m.inputPrefix())))
 
 	headerH := lipgloss.Height(m.headerView())
@@ -929,13 +938,13 @@ func (m *Model) layout() {
 
 	// Diff viewer fills most of the screen (modal-width box, minus border/header).
 	// Its box is border (2) + Padding(0,1) (2), so the text width is w-4.
-	diffVW := max(m.modalWidth()-4, 20)
-	diffVH := max(m.height-6, 4)
+	diffVW := max(m.diffWidth()-4, 1)
+	diffVH := max(m.height-6, 1)
 
 	// Help viewer: modal box minus border (2) + padding (4) horizontally, and
 	// minus chrome + header/blank lines vertically.
-	helpVW := max(m.modalWidth()-6, 20)
-	helpVH := max(m.height-8, 4)
+	helpVW := max(m.modalInner(), 1)
+	helpVH := max(m.height-8, 1)
 
 	if !m.ready {
 		m.viewport = viewport.New(

@@ -148,10 +148,13 @@ func (m *Model) sidebarSections(inner int) []string {
 	m.ensureMeasuredRatio()
 	if tokens := m.displayTokens(); tokens > 0 {
 		text := fmt.Sprintf("%dk / %dk ctx", tokens/1000, m.contextLimit/1000)
+		style, fill := mutedStyle, lipgloss.NewStyle().Foreground(m.mode.color())
 		if tokens > m.contextLimit*8/10 {
-			status += "\n" + errorStyle.Render(text)
-		} else {
-			status += "\n" + mutedStyle.Render(text)
+			style, fill = errorStyle, errorStyle
+		}
+		status += "\n" + style.Render(text)
+		if m.contextLimit > 0 {
+			status += "\n" + sidebarGauge(float64(tokens)/float64(m.contextLimit), inner, fill)
 		}
 	}
 	if toast := m.activeToast(); toast != "" {
@@ -166,6 +169,13 @@ func (m *Model) sidebarSections(inner int) []string {
 		out = append(out, dreams)
 	}
 	return out
+}
+
+// sidebarGauge is a full-width progress bar ending in its percentage.
+func sidebarGauge(frac float64, inner int, fill lipgloss.Style) string {
+	frac = min(max(frac, 0), 1)
+	done, left := gauge(frac, inner-5)
+	return fill.Render(done) + borderStyle.Render(left) + mutedStyle.Render(fmt.Sprintf(" %3.0f%%", frac*100))
 }
 
 // dreamSidebar renders sleep state and the dreams gathered this session. Empty

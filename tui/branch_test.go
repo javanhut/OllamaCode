@@ -214,3 +214,27 @@ func (m *Model) slashInput(t *testing.T, val string) (tea.Model, tea.Cmd) {
 	m.input.SetValue(val)
 	return m.updateChatKey(tea.KeyPressMsg{Code: tea.KeyEnter})
 }
+
+// /load replaces the checklist along with the conversation. The sidebar used to
+// go on showing the previous session's tasks as this one's progress.
+func TestLoadReplacesTodos(t *testing.T) {
+	m := branchModel(t)
+	for _, s := range []session.Session{
+		{Name: "with-tasks", Todos: []session.Todo{{Content: "saved step", Status: "in_progress"}}},
+		{Name: "without-tasks"},
+	} {
+		if err := session.Save(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.todos = &todoList{}
+	m.todos.set([]todoItem{{Content: "stale step", Status: todoPending}})
+	m.loadCommand("with-tasks")
+	if got := m.todos.get(); len(got) != 1 || got[0].Content != "saved step" || got[0].Status != todoInProgress {
+		t.Fatalf("todos after /load = %+v", got)
+	}
+	m.loadCommand("without-tasks")
+	if got := m.todos.get(); len(got) != 0 {
+		t.Fatalf("previous session's todos survived /load: %+v", got)
+	}
+}

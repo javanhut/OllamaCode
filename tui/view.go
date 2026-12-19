@@ -9,6 +9,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 var slashCommands = []struct {
@@ -46,7 +47,7 @@ var slashCommands = []struct {
 	{"/face", "toggle the mascot overlay on/off"},
 	{"/welcome", "toggle the startup welcome panel on/off"},
 	{"/verify", "toggle auto compile-check after edits"},
-	{"/verbose", "toggle detailed tool output"},
+	{"/verbose", "show full tool results instead of the first 12 lines"},
 	{"/stats", "session timing and token totals"},
 	{"/rate", "rate the last turn good/bad for the fine-tune dataset"},
 	{"/jobs", "list and kill background shell and sub-agent jobs"},
@@ -146,7 +147,7 @@ func (m *Model) View() tea.View {
 	case stateModelPicker:
 		v.SetContent(m.overlayModal(base, m.pickerModal()))
 	case stateHelp:
-		v.SetContent(m.overlayModal(base, m.helpModal()))
+		v.SetContent(m.overlayModal(hintStyle.Render(ansi.Strip(base)), m.helpModal()))
 	case stateNotes:
 		v.SetContent(m.overlayModal(base, m.notesModal()))
 	case statePermission:
@@ -203,11 +204,12 @@ func (m *Model) headerView() string {
 		Bold(true).
 		Padding(0, 1)
 	mode := strings.ToUpper(m.mode.String())
-	brand := chip.Render("ollama code")
+	brandStyle := chip.Background(textColor)
+	brand := brandStyle.Render("Ollama Code")
 	modeChip := chip.Render(mode)
 	// Shrink the badges before anything is allowed to wrap onto a second row.
 	if lipgloss.Width(brand)+lipgloss.Width(modeChip) > width {
-		brand = chip.Render("oc")
+		brand = brandStyle.Render("OC")
 	}
 	if lipgloss.Width(brand)+lipgloss.Width(modeChip) > width {
 		modeChip = chip.Render(mode[:1])
@@ -266,7 +268,11 @@ func (m *Model) headerView() string {
 
 	pad := max(0, width-lipgloss.Width(left)-lipgloss.Width(right))
 	row := chromeStyle.Width(width).Render(left + chromeStyle.Render(strings.Repeat(" ", pad)) + right)
-	rule := lipgloss.NewStyle().Foreground(c).Render(strings.Repeat("─", width))
+	// Echo the llama ears under the wordmark without taking another row.
+	rule := borderStyle.Render(strings.Repeat("─", width))
+	if width >= 24 {
+		rule = asciiStyle.Render("────╯╰╯╰─────") + borderStyle.Render(strings.Repeat("─", width-13))
+	}
 	return row + "\n" + rule
 }
 
@@ -350,6 +356,18 @@ func (m *Model) suggestionMenuView(suggestions []string, descFor func(string) st
 	if m.height > 0 {
 		rows = clamp(m.height/3, 3, slashMenuRows) // never eat the transcript on a short terminal
 	}
+	// What's left once the header (2), one transcript row, the narrow status line
+	// (1), the input and the menu's own borders (2) are in. The caption takes two
+	// more, and is the first to go: overflowing pushed the input off the screen.
+	caption := true
+	if m.height > 0 {
+		room := m.height - 6 - m.input.Height()
+		caption = room >= 5
+		if caption {
+			room -= 2
+		}
+		rows = clamp(rows, 1, max(room, 1))
+	}
 	win := pickerWindow(total, selected, rows)
 
 	hint := "↑↓ move · tab complete · enter select"
@@ -369,6 +387,13 @@ func (m *Model) suggestionMenuView(suggestions []string, descFor func(string) st
 	if m.width > 0 {
 		inner = min(inner, m.width-5) // border (2) + padding (2) + left margin (1)
 	}
+	inner = max(inner, 1)
+	if lipgloss.Width(hint)+lipgloss.Width(counter)+1 > inner {
+		hint = "↑↓ · tab · enter"
+	}
+	if lipgloss.Width(hint)+lipgloss.Width(counter)+1 > inner {
+		hint = ""
+	}
 	descCol := max(inner-nameW-4, 1)
 
 	var lines []string
@@ -380,14 +405,16 @@ func (m *Model) suggestionMenuView(suggestions []string, descFor func(string) st
 			lines = append(lines, selStyle.Width(inner).Render(truncatePlain(text, inner)))
 			continue
 		}
-		lines = append(lines,
-			"  "+nameStyle.Render(fmt.Sprintf("%-*s", nameW, s))+"  "+descStyle.Render(truncatePlain(desc, descCol)))
+		row := "  " + nameStyle.Render(fmt.Sprintf("%-*s", nameW, s)) + "  " + descStyle.Render(truncatePlain(desc, descCol))
+		lines = append(lines, ansi.Truncate(row, inner, ""))
 	}
 
 	// A rule and a caption row close the box: hint left, position right.
-	lines = append(lines, borderStyle.Render(strings.Repeat("─", inner)))
-	gap := max(inner-lipgloss.Width(hint)-lipgloss.Width(counter), 1)
-	lines = append(lines, hintStyle.Render(hint)+strings.Repeat(" ", gap)+mutedStyle.Render(counter))
+	if caption {
+		lines = append(lines, borderStyle.Render(strings.Repeat("─", inner)))
+		gap := max(inner-lipgloss.Width(hint)-lipgloss.Width(counter), 0)
+		lines = append(lines, hintStyle.Render(hint)+strings.Repeat(" ", gap)+mutedStyle.Render(counter))
+	}
 
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -522,26 +549,38 @@ func (m *Model) inputView() string {
 // emptyState is the quiet stand-in for the welcome panel when it's switched
 // off: enough to orient a fresh session without filling the screen.
 func (m *Model) emptyState() string {
-	rows := []string{
-		"",
-		mutedStyle.Render("Ask for a change, or start with a command."),
-		"",
-		hintStyle.Render("/help      ") + mutedStyle.Render("all commands"),
-		hintStyle.Render("shift+tab  ") + mutedStyle.Render("switch mode"),
-		hintStyle.Render("@file      ") + mutedStyle.Render("pull a file into the message"),
+	keys := []struct{ key, action string }{
+		{"/model", "choose a model"},
+		{"@file", "attach a file"},
+		{"shift+tab", "switch mode"},
+		{"/help", "browse commands and shortcuts"},
 	}
-	return "  " + strings.Join(rows, "\n  ") + "\n"
+	width := max(1, m.viewport.Width()-13)
+	rows := []string{"  " + headingStyle.Render("Ask for a change")}
+	for _, item := range keys {
+		desc := ansi.Wrap(item.action, width, "")
+		rows = append(rows, "  "+asciiStyle.Render(padCell(item.key, 11))+
+			strings.ReplaceAll(bodyStyle.Render(desc), "\n", "\n"+strings.Repeat(" ", 13)))
+	}
+	// Keep the shortcut column intact when the sidebar or a split pane
+	// leaves too little room for the llama.
+	llama := asciiStyle.Render(ollamaLlamaTiny)
+	guide := strings.Join(rows, "\n")
+	if lipgloss.Width(llama)+lipgloss.Width(guide) <= m.viewport.Width() {
+		guide = lipgloss.JoinHorizontal(lipgloss.Top, llama, guide)
+	}
+	return "\n" + guide + "\n"
 }
 
 func (m *Model) welcomePanel() string {
-	width := 96
-	if m.width > 0 {
-		width = clamp(m.width-8, 46, 96)
+	// Measured against the transcript pane, not the terminal: with the sidebar
+	// open the panel was wider than its column and every row wrapped.
+	pane := m.viewport.Width()
+	if pane < 46 {
+		return m.emptyState()
 	}
-	margin := 0
-	if m.width > width {
-		margin = (m.width - width) / 2
-	}
+	width := min(pane-2, 96)
+	margin := (pane - width) / 2
 	prefix := strings.Repeat(" ", margin)
 
 	title := fmt.Sprintf(" Ollama Code %s ", appVersion)
@@ -550,15 +589,26 @@ func (m *Model) welcomePanel() string {
 	top := panelBorder.Render("╭─") + headingStyle.Render(title) + panelBorder.Render(strings.Repeat("─", topFill)+"╮")
 	bottom := panelBorder.Render("╰" + strings.Repeat("─", width-2) + "╯")
 	inner := width - 4 // 1 char border + 1 char pad on each side
-	rowStyle := lipgloss.NewStyle().Background(surfaceColor)
 
 	rows := []string{""}
-	rows = append(rows, centerCell(bodyStyle.Bold(true).Render("Layla's in. Let's write something worth keeping."), inner))
+	for line := range strings.SplitSeq(ansi.Wrap("Layla's in. Let's write something worth keeping.", inner, ""), "\n") {
+		rows = append(rows, centerCell(bodyStyle.Bold(true).Render(line), inner))
+	}
 	rows = append(rows, "")
-	rows = append(rows, llamaRows(inner)...)
-	rows = append(rows, "")
-	rows = append(rows, m.welcomeInfoRows(inner)...)
-	rows = append(rows, "")
+	// The transcript opens pinned to the bottom, so a panel taller than the pane
+	// loses its greeting. The llama shrinks to suit, then steps out entirely.
+	info := append(m.welcomeInfoRows(inner), "")
+	tiny := strings.Split(ollamaLlamaTiny, "\n")
+	for i, line := range tiny {
+		tiny[i] = centerCell(asciiStyle.Render(line), inner)
+	}
+	for _, llama := range [][]string{llamaRows(inner), tiny} {
+		if len(rows)+len(llama)+1+len(info)+2 <= m.viewport.Height() {
+			rows = append(append(rows, llama...), "")
+			break
+		}
+	}
+	rows = append(rows, info...)
 
 	var b strings.Builder
 	b.WriteString(prefix)
@@ -567,9 +617,7 @@ func (m *Model) welcomePanel() string {
 	for i, row := range rows {
 		b.WriteString(prefix)
 		b.WriteString(panelBorder.Render("│"))
-		b.WriteString(rowStyle.Render(" "))
-		b.WriteString(rowStyle.Render(padCell(row, inner)))
-		b.WriteString(rowStyle.Render(" "))
+		b.WriteString(" " + padCell(row, inner) + " ")
 		b.WriteString(panelBorder.Render("│"))
 		if i < len(rows)-1 {
 			b.WriteString("\n")
@@ -623,6 +671,9 @@ func llamaRows(width int) []string {
 	}
 	return rows
 }
+
+// ollamaLlamaTiny is the same animal in five rows, for where the big one won't fit.
+const ollamaLlamaTiny = "   ╭╮   ╭╮  \n   │╰───╯│  \n  ╭╯ • • ╰╮ \n  │  (ᴥ)  │ \n  ╰─╮   ╭─╯ "
 
 const ollamaLlamaSmallASCII = `
           @@@@            @@@@

@@ -784,6 +784,9 @@ func (m *Model) updatePermission(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.state = stateChat
 		return m, nil
 	}
+	if m.scrollModal(msg.String()) {
+		return m, nil
+	}
 	switch msg.String() {
 	case "y", "enter":
 		i := m.pending.index
@@ -1272,6 +1275,7 @@ func (m *Model) updateChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "/stats":
 			m.input.Reset()
+			m.modalTop = 0
 			m.state = stateStats
 			return m, nil
 		case "/compact":

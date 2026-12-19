@@ -290,7 +290,7 @@ The recipe and its safety rules are described in [research.md](research.md).
 | Command | Description |
 |---|---|
 | `/help`, `/?` | Help screen |
-| `/verbose` | Toggle detailed tool output |
+| `/verbose` | Show full tool results instead of the first 12 lines, in the expanded view (`ctrl+t`); also `ctrl+o` |
 | `/show_thinking`, `/thinking` | Show reasoning in an isolated live block and retain it with the completed answer |
 | `/face` | Toggle the mascot overlay |
 | `/welcome` | Toggle the startup panel |

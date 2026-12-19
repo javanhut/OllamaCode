@@ -212,3 +212,79 @@ func TestStreamMarkdownRewrapsOnResize(t *testing.T) {
 		}
 	}
 }
+
+func TestUserTranscriptWrapsWords(t *testing.T) {
+	m := newSized(t)
+	m.history = []api.Message{{Role: "user", Content: "alpha beta gamma delta epsilon\nsecond line"}}
+	m.viewport.SetWidth(20)
+	m.refreshTranscript()
+	out := ansi.Strip(m.transcript.String())
+	if !strings.Contains(out, "alpha beta gamma\ndelta epsilon\nsecond line") {
+		t.Fatalf("user text not word-wrapped: %q", out)
+	}
+}
+
+func TestExpandedToolShowsArgumentsAndResultWithoutVerbose(t *testing.T) {
+	m := orderedTurnModel()
+	m.expandTools = true
+	m.viewport.SetWidth(80)
+	turn, _ := m.collectAssistantTurn(0)
+	var b strings.Builder
+	m.writeAssistantTurn(&b, &turn, false)
+	out := ansi.Strip(b.String())
+	for _, want := range []string{"a.go", "package main"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expanded tool missing %q: %s", want, out)
+		}
+	}
+}
+
+func TestToolTranscriptAcrossResize(t *testing.T) {
+	m := newSized(t)
+	m.cfg.Verbose = false
+	m.streaming = true
+	path := strings.Repeat("目录/naïve-e\u0301/🦙/", 9) + "main.go"
+	call := tools.ToolCall{Function: tools.ToolCallFunction{Name: "read_file", Arguments: json.RawMessage(`{"path":"` + path + `"}`)}}
+	m.history = []api.Message{
+		{Role: "user", Content: "inspect " + path},
+		{Role: "assistant", ToolCalls: []tools.ToolCall{call}},
+	}
+	m.pending = &pendingBatch{calls: []tools.ToolCall{call}}
+	m.refreshTranscript()
+	m = press(t, m, 't', tea.ModCtrl)
+	for _, done := range []bool{false, true} {
+		if done {
+			m.pending = nil
+			m.streaming = false
+			m.history = append(m.history, api.Message{Role: "tool", ToolName: "read_file", Content: "found " + path}, api.Message{Role: "user", Content: "next"})
+		}
+		for _, width := range []int{120, 80, 41, 24, 100} {
+			m.Update(tea.WindowSizeMsg{Width: width, Height: 24})
+			out := ansi.Strip(m.transcript.String())
+			for line := range strings.SplitSeq(out, "\n") {
+				if ansi.StringWidth(line) > m.viewport.Width() {
+					t.Errorf("width %d, viewport %d: overflow %q", width, m.viewport.Width(), line)
+					break
+				}
+			}
+			flat := strings.Join(strings.Fields(out), "")
+			want := 2
+			if done {
+				want++
+			}
+			if strings.Contains(flat, "runningread_file…(0/1)") == done || strings.Contains(flat, "(pending)") == done {
+				t.Fatalf("wrong progress: %s", out)
+			}
+			if strings.Count(flat, path) != want || !strings.Contains(flat, string(call.Function.Arguments)) || strings.Contains(flat, "Result:") != done || strings.Contains(flat, "completed") != done {
+				t.Fatalf("width %d done=%v: missing or stale details:\n%s", width, done, out)
+			}
+			if !m.viewport.AtBottom() {
+				t.Errorf("lost bottom at %d", width)
+			}
+		}
+	}
+	m = press(t, m, 't', tea.ModCtrl)
+	if out := ansi.Strip(m.transcript.String()); strings.Contains(out, "Arguments:") || strings.Contains(out, "found") || !strings.Contains(out, "read_file") {
+		t.Fatal(out)
+	}
+}

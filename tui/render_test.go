@@ -55,17 +55,12 @@ func TestStripLatexMath_SkipsFencedCode(t *testing.T) {
 	}
 }
 
-func TestRenderCollapsedTool_FencedDump(t *testing.T) {
+func TestToolEntryLiteralOutput(t *testing.T) {
 	call := tools.ToolCall{Function: tools.ToolCallFunction{Name: "run_shell"}}
 	content := "# not a heading\n- not a list\nhas ``` backticks\n\x1b[31mred\x1b[0m"
-	got := renderCollapsedTool(call, content, true, 80)
-	// Raw markdown metacharacters must sit inside a fence longer than the
-	// backtick run in the content, and ANSI escapes must be stripped.
-	if !strings.Contains(got, "````\n# not a heading\n- not a list\nhas ``` backticks\nred\n````") {
-		t.Fatalf("expected fenced, stripped dump, got:\n%s", got)
-	}
-	if strings.Contains(got, "> ") {
-		t.Fatalf("dump still uses blockquote lines:\n%s", got)
+	got := stripANSI(renderToolEntry(toolCallEntry{call: call, result: content, hasResult: true}, 80, false))
+	if !strings.Contains(got, "  # not a heading\n  - not a list\n  has ``` backticks\n  red") {
+		t.Fatalf("expected literal, stripped output, got:\n%s", got)
 	}
 }
 
@@ -120,5 +115,24 @@ func TestSplitStableMarkdown(t *testing.T) {
 		if stable != want[0] || tail != want[1] {
 			t.Errorf("splitStableMarkdown(%q) = (%q, %q), want (%q, %q)", in, stable, tail, want[0], want[1])
 		}
+	}
+}
+
+func TestToolEntryStructuredFailure(t *testing.T) {
+	entry := toolCallEntry{
+		call:      tools.ToolCall{Function: tools.ToolCallFunction{Name: "read_file"}},
+		hasResult: true,
+		result:    `{"ok":false,"summary":"missing file","data":{"line":42},"hint":"check path"}`,
+	}
+	got := stripANSI(renderToolEntry(entry, 30, false))
+	for _, want := range []string{"(failed)", "{}", "missing file", `{"line":42}`, "check path"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %q", want, got)
+		}
+	}
+	entry.result = strings.Repeat("row\n", 12) + "hidden"
+	got = stripANSI(renderToolEntry(entry, 30, false))
+	if strings.Count(got, "row") != 12 || strings.Contains(got, "hidden") || !strings.Contains(got, "…") {
+		t.Fatal(got)
 	}
 }

@@ -1,11 +1,14 @@
 package tui
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/glamour"
@@ -56,16 +59,15 @@ var hunkRe = regexp.MustCompile(`^@@ -(\d+),\d+ \+(\d+),\d+ @@`)
 
 // colorizeDiff styles a unified-diff block: additions green, deletions red,
 // file/hunk headers dim. Each line gets a line-number gutter — the new file's
-// number, except deletions which show the old file's. Lines are truncated to
-// width and the block is capped so one large edit can't flood the transcript.
+// number, except deletions which show the old file's. Long lines wrap under
+// their own text; the block and each line are capped so one large edit or a
+// minified file can't flood the transcript.
 func colorizeDiff(diff string, width int) string {
 	const maxLines = 200
 	const gutter = 5 // "1234 "
-	if width < 20 {
-		width = 20
-	}
-	body := max(width-gutter, 10)
-	lines := strings.Split(diff, "\n")
+	body := max(width-gutter, 4)
+	maxWrap := max(400/body, 4) // rows one source line may take: ~400 columns of it
+	lines := strings.Split(expandTabs(stripControl(diff)), "\n")
 	truncated := false
 	if len(lines) > maxLines {
 		lines = lines[:maxLines]
@@ -93,19 +95,34 @@ func colorizeDiff(diff string, width int) string {
 			oldNo++
 			newNo++
 		}
-		b.WriteString(diffMetaStyle.Render(fmt.Sprintf("%4s ", num)))
-		ln = truncatePlain(ln, body)
+		style := mutedStyle
 		switch kind {
 		case 'm':
-			b.WriteString(diffMetaStyle.Render(ln))
+			style = diffMetaStyle
 		case '+':
-			b.WriteString(diffAddStyle.Render(ln))
+			style = diffAddStyle
 		case '-':
-			b.WriteString(diffDelStyle.Render(ln))
-		default:
-			b.WriteString(mutedStyle.Render(ln))
+			style = diffDelStyle
 		}
-		b.WriteByte('\n')
+		// Continuation rows sit one column in, past the +/- marker.
+		rows := []string{ln}
+		if lipgloss.Width(ln) > body {
+			_, size := utf8.DecodeRuneInString(ln)
+			rows = strings.Split(ansi.Wrap(ln[size:], body-2, ""), "\n")
+			rows[0] = ln[:size] + rows[0]
+		}
+		if len(rows) > maxWrap {
+			rows = rows[:maxWrap]
+			rows[maxWrap-1] = ansi.Truncate(rows[maxWrap-1], body-2, "") + "…"
+		}
+		for i, row := range rows {
+			if i > 0 {
+				num, row = "", " "+row
+			}
+			b.WriteString(diffMetaStyle.Render(fmt.Sprintf("%4s ", num)))
+			b.WriteString(style.Render(row))
+			b.WriteByte('\n')
+		}
 	}
 	if truncated {
 		b.WriteString(diffMetaStyle.Render("… (diff truncated)"))
@@ -132,107 +149,136 @@ func plural(n int) string {
 	return "s"
 }
 
-func uniqueNames(in []string) []string {
-	seen := make(map[string]bool, len(in))
-	out := make([]string, 0, len(in))
-	for _, s := range in {
-		if seen[s] {
-			continue
-		}
-		seen[s] = true
-		out = append(out, s)
-	}
-	return out
-}
+// expandTabs replaces tabs with spaces. Width functions count a tab as zero
+// columns and the viewport draws it as several, so any tab left in measured text
+// overflows its row — which for gofmt'd code is nearly every line of a diff.
+func expandTabs(s string) string { return strings.ReplaceAll(s, "\t", "    ") }
 
 // stripControl removes ANSI escape sequences and stray control characters
 // (except \n and \t) so pasted text or tool output can't corrupt the terminal
-// layout when echoed back into the transcript.
+// layout when echoed back into the transcript. That includes DEL and the C1
+// block, where some terminals accept U+009B as the start of an escape sequence.
 func stripControl(s string) string {
 	s = ansi.Strip(s)
 	return strings.Map(func(r rune) rune {
-		if r < ' ' && r != '\n' && r != '\t' {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
 			return -1
 		}
 		return r
 	}, s)
 }
 
-// codeFence returns a backtick fence guaranteed to be longer than any
-// backtick run in content, so content can never close its own code block.
-func codeFence(content string) string {
-	longest, run := 0, 0
-	for _, r := range content {
-		if r == '`' {
-			run++
-			longest = max(longest, run)
-		} else {
-			run = 0
+// Render tool data literally. Markdown would reinterpret output and add a
+// second wrap margin behind the viewport's back. full lifts the cap on result
+// lines (/verbose, ctrl+o).
+func renderToolEntry(entry toolCallEntry, width int, full bool) string {
+	status, style := "pending", headingStyle
+	content := entry.result
+	var hint string
+	if entry.hasResult {
+		status, style = "completed", diffAddStyle
+		if !tools.ToolResultOK(content) {
+			status, style = "failed", diffDelStyle
+		}
+		if result, ok := tools.DecodeToolResult(content); ok {
+			details := result.Evidence
+			if len(result.Data) > 0 {
+				details = append(details, string(result.Data))
+			}
+			content = strings.Join(details, "\n")
+			if content == "" || !result.OK {
+				content = strings.TrimRight(result.Summary+"\n"+content, "\n")
+			}
+			hint = result.Hint
 		}
 	}
-	return strings.Repeat("`", max(3, longest+1))
-}
-
-// fencedDump wraps raw content in a fenced code block so markdown
-// metacharacters in tool output aren't re-parsed by the renderer. Lines are
-// capped at maxLines and truncated to width cells.
-func fencedDump(content string, maxLines, width int) string {
-	content = stripControl(content)
-	lines := strings.Split(strings.TrimRight(content, "\n"), "\n")
-	truncated := false
-	if len(lines) > maxLines {
-		lines = lines[:maxLines]
-		truncated = true
-	}
-
+	width = max(width, 4)
 	var b strings.Builder
-	b.WriteString(codeFence(content))
-	for _, line := range lines {
-		b.WriteString("\n" + ansi.Truncate(line, width, "..."))
-	}
-	if truncated {
-		b.WriteString("\n…")
-	}
-	b.WriteString("\n" + codeFence(content))
-	return b.String()
-}
-
-func renderCollapsedTool(call tools.ToolCall, content string, verbose bool, width int) string {
-	status := "completed"
-	if !tools.ToolResultOK(content) {
-		status = "failed"
-	}
-	if result, ok := tools.DecodeToolResult(content); ok && verbose {
-		var details []string
-		details = append(details, result.Evidence...)
-		if result.Hint != "" {
-			details = append(details, result.Hint)
-		}
-		content = strings.Join(details, "\n")
-		if content == "" {
-			content = result.Summary
+	name := stripControl(entry.call.Function.Name)
+	header := bodyStyle.Bold(true).Render("› "+name) + " " + style.Render("("+status+")")
+	b.WriteString(lipgloss.Wrap(header, width, ""))
+	writeField := func(label, value string) {
+		b.WriteString("\n  " + mutedStyle.Render(label) + "\n")
+		value = expandTabs(stripControl(value))
+		for i, line := range strings.Split(ansi.Hardwrap(value, width-2, true), "\n") {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			b.WriteString("  " + bodyStyle.Render(line))
 		}
 	}
-
-	header := fmt.Sprintf("**›** `%s` (%s)", call.Function.Name, status)
-	if !verbose {
-		return header
-	}
-
-	return header + "\n" + fencedDump(content, 12, width)
-}
-
-func renderToolCall(call tools.ToolCall, verbose bool, width int) string {
-	name := fmt.Sprintf("**›** `%s`", call.Function.Name)
-	if !verbose {
-		return name
-	}
-	args := stripControl(strings.TrimSpace(string(call.Function.Arguments)))
+	args := strings.TrimSpace(string(entry.call.Function.Arguments))
 	if args == "" {
 		args = "{}"
 	}
-	args = ansi.Truncate(strings.ReplaceAll(args, "\n", " "), width, "...")
-	return name + "\n" + codeFence(args) + "\n" + args + "\n" + codeFence(args)
+	writeField("Arguments:", args)
+	if entry.hasResult {
+		// Cap source lines, not wrapped rows, so a long path keeps its tail.
+		const maxLines = 12
+		lines := strings.Split(strings.TrimRight(content, "\n"), "\n")
+		if hidden := len(lines) - maxLines; hidden > 0 && !full {
+			lines = append(lines[:maxLines], fmt.Sprintf("… %d more line%s · ctrl+o shows all", hidden, plural(hidden)))
+		}
+		writeField("Result:", strings.Join(lines, "\n"))
+		if hint != "" {
+			b.WriteString("\n" + mutedStyle.Render(ansi.Wrap(stripControl(hint), width, "")))
+		}
+	}
+	return b.String()
+}
+
+// toolSubject is what a call acts on — the file, command or query — as one line
+// of plain text, so a collapsed call still says more than its tool's name.
+func toolSubject(call tools.ToolCall, width int) string {
+	var args map[string]any
+	if json.Unmarshal(call.Function.Arguments, &args) != nil {
+		return ""
+	}
+	for _, key := range []string{"path", "file_path", "command", "pattern", "query", "symbol", "url", "question", "name", "task", "id"} {
+		val := args[key]
+		if val == nil || val == "" {
+			continue
+		}
+		text := strings.Join(strings.Fields(stripControl(fmt.Sprint(val))), " ")
+		if over := lipgloss.Width(text) - width; over > 0 && strings.HasSuffix(key, "path") {
+			return "…" + ansi.TruncateLeft(text, over+1, "") // a path's useful end is its last
+		}
+		return ansi.Truncate(text, width, "…")
+	}
+	return ""
+}
+
+// renderToolRow is one collapsed call: outcome, tool, subject, and for a failure
+// the reason. A run of calls used to collapse to a list of names that looked the
+// same whether every one had worked or every one had failed.
+func renderToolRow(entry toolCallEntry, width int) string {
+	mark, style := "○", mutedStyle
+	failed := entry.hasResult && !tools.ToolResultOK(entry.result)
+	switch {
+	case failed:
+		mark, style = "✗", diffDelStyle
+	case entry.hasResult:
+		mark, style = "✔", diffAddStyle
+	}
+	name := ansi.Truncate(stripControl(entry.call.Function.Name), max(width-4, 1), "…")
+	row := "  " + style.Render(mark) + " " + bodyStyle.Render(name)
+	if room := width - lipgloss.Width(row) - 2; room >= 8 {
+		if subject := toolSubject(entry.call, room); subject != "" {
+			row += "  " + mutedStyle.Render(subject)
+		}
+	}
+	if failed {
+		reason := entry.result
+		if result, ok := tools.DecodeToolResult(reason); ok {
+			reason = result.Summary
+		}
+		reason = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(stripControl(reason)), "error:"))
+		reason, _, _ = strings.Cut(reason, "\n")
+		if reason != "" {
+			row += "\n" + diffDelStyle.Render("    "+ansi.Truncate(expandTabs(reason), max(width-4, 1), "…"))
+		}
+	}
+	return row
 }
 
 // laylaMarkdownStyle returns a glamour style based on the dark theme but with

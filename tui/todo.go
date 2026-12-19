@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/javanhut/ollama_code/tools"
 )
 
@@ -281,14 +282,20 @@ func (m *Model) todoSidebar(inner int) string {
 	}
 	var b strings.Builder
 	b.WriteString(m.sidebarHeading(fmt.Sprintf("Tasks (%d/%d)", done, len(items))))
+	b.WriteString("\n" + sidebarGauge(float64(done)/float64(len(items)), inner, diffAddStyle))
 	for _, it := range items {
-		text := truncatePlain(it.Content, inner-2)
+		content := strings.Join(strings.Fields(stripControl(it.Content)), " ")
+		text := truncatePlain(content, inner-2)
 		b.WriteString("\n")
 		switch it.Status {
 		case todoCompleted:
 			b.WriteString(mutedStyle.Render("✔ " + text))
 		case todoInProgress:
+			// The step being worked on is the one worth reading in full.
+			text = strings.ReplaceAll(ansi.Wrap(content, max(inner-2, 1), ""), "\n", "\n  ")
 			b.WriteString(bodyStyle.Bold(true).Render("▶ " + text))
+		case todoBlocked:
+			b.WriteString(diffDelStyle.Render("✗ " + text))
 		default:
 			b.WriteString(bodyStyle.Render("☐ " + text))
 		}

@@ -47,8 +47,14 @@ func overlay(bg, fg string, col, row int) string {
 		if bgW < need {
 			bgLine += strings.Repeat(" ", need-bgW)
 		}
-		left := ansi.Truncate(bgLine, col, "")
-		right := ansi.TruncateLeft(bgLine, col+lipgloss.Width(fgLine), "")
+		// A wide glyph straddling an edge can't be painted in half. Blank
+		// the uncovered cell so the box and everything beyond it stay put.
+		left := padCell(ansi.Truncate(bgLine, col, ""), col)
+		end := col + lipgloss.Width(fgLine)
+		right := ansi.TruncateLeft(bgLine, end, "")
+		if lipgloss.Width(right) > max(bgW-end, 0) {
+			right = " " + ansi.TruncateLeft(bgLine, end+1, "")
+		}
 		bgLines[target] = left + fgLine + right
 	}
 	return strings.Join(bgLines, "\n")
@@ -68,6 +74,10 @@ func (m *Model) modalWidth() int {
 func (m *Model) modalInner() int { return m.modalWidth() - 6 }
 
 func (m *Model) modalHeader(title, hint string, innerW int) string {
+	// Too tight for both: the footer repeats the hint, so the title wins.
+	if lipgloss.Width(title)+1+lipgloss.Width(hint) > innerW {
+		return modalTitleStyle.Render(truncatePlain(title, innerW))
+	}
 	t := modalTitleStyle.Render(title)
 	h := modalHintStyle.Render(hint)
 	pad := max(1, innerW-lipgloss.Width(t)-lipgloss.Width(h))
@@ -75,10 +85,9 @@ func (m *Model) modalHeader(title, hint string, innerW int) string {
 }
 
 func (m *Model) settingsModal() string {
-	w := m.modalWidth()
 	innerW := m.modalInner()
 	for _, in := range []*textinput.Model{&m.urlInput, &m.keyInput, &m.nameInput, &m.envInput} {
-		in.SetWidth(innerW - 6)
+		in.SetWidth(max(innerW-lipgloss.Width(in.Prompt)-1, 1)) // 1 = the cursor cell
 	}
 
 	targets := m.settingsTargets()
@@ -91,11 +100,12 @@ func (m *Model) settingsModal() string {
 		label = target
 	}
 
-	var b strings.Builder
-	b.WriteString(m.modalHeader("Endpoints", "esc", innerW))
-	b.WriteString("\n\n")
-
+	var body []string
+	focus := -1
 	for _, f := range m.settingsFields() {
+		if f == m.settingsFocus {
+			focus = len(body)
+		}
 		switch f {
 		case settingsFocusTarget:
 			row := modalMutedStyle.Render("Endpoint  ") +
@@ -106,15 +116,15 @@ func (m *Model) settingsModal() string {
 					modalAccentStyle.Render("‹ "+truncatePlain(label, max(innerW-22, 8))+" › ") +
 					modalMutedStyle.Render(fmt.Sprintf("←→  %d/%d", m.settingsTarget+1, len(targets)))
 			}
-			b.WriteString(row + "\n\n")
+			body = append(body, row, "")
 		case settingsFocusName:
-			b.WriteString(m.nameInput.View() + "\n")
+			body = append(body, m.nameInput.View())
 		case settingsFocusURL:
-			b.WriteString(m.urlInput.View() + "\n")
+			body = append(body, m.urlInput.View())
 		case settingsFocusKey:
-			b.WriteString(m.keyInput.View() + "\n")
+			body = append(body, m.keyInput.View())
 		case settingsFocusEnv:
-			b.WriteString(m.envInput.View() + "\n")
+			body = append(body, m.envInput.View())
 		case settingsFocusNative:
 			wire := providerKindLabel(m.settingsKind)
 			row := modalMutedStyle.Render("Wire  ") + modalBodyStyle.Render("‹ "+wire+" ›")
@@ -122,7 +132,7 @@ func (m *Model) settingsModal() string {
 				row = modalMutedStyle.Render("Wire  ") + modalAccentStyle.Render("‹ "+wire+" › ") +
 					modalMutedStyle.Render("space")
 			}
-			b.WriteString(row + "\n")
+			body = append(body, row)
 
 		case settingsFocusTrust:
 			state := "off — headless runs abort on Cursor's trust prompt"
@@ -134,29 +144,24 @@ func (m *Model) settingsModal() string {
 				row = modalMutedStyle.Render("Trust ") + modalAccentStyle.Render("‹ "+state+" › ") +
 					modalMutedStyle.Render("space")
 			}
-			b.WriteString(row + "\n")
+			body = append(body, row)
 		}
 	}
 
-	b.WriteString(modalMutedStyle.Render(truncatePlain(m.settingsFieldHint(target), innerW)))
-	b.WriteString("\n\n")
+	body = append(body, modalMutedStyle.Render(ansi.Wrap(m.settingsFieldHint(target), innerW, "")))
 	if m.statusMsg != "" {
 		style := modalMutedStyle
 		if m.statusErr {
 			style = modalErrorStyle
 		}
-		b.WriteString(style.Render(truncatePlain(m.statusMsg, innerW)))
-		b.WriteString("\n\n")
+		body = append(body, "", style.Render(ansi.Wrap(stripControl(m.statusMsg), innerW, "")))
 	}
 
-	hint := modalMutedStyle.Render("↑↓ ") + modalBodyStyle.Render("field") +
-		modalMutedStyle.Render("   ←→ ") + modalBodyStyle.Render("change") +
-		modalMutedStyle.Render("   enter ") + modalBodyStyle.Render("save & test")
+	keys := []string{"↑↓", "field", "←→", "change", "enter", "save & test", "esc", "close"}
 	if target != "" {
-		hint += modalMutedStyle.Render("   ctrl+d ") + modalBodyStyle.Render("delete")
+		keys = append(keys, "ctrl+d", "delete")
 	}
-	b.WriteString(hint)
-	return modalStyle.Width(w).Render(b.String())
+	return m.modalFrame("Endpoints", "esc", body, focus, modalKeys(innerW, keys...))
 }
 
 // settingsFieldHint explains the fields for the selected wire format. A cursor
@@ -197,15 +202,12 @@ func (m *Model) settingsKeyHint(target string) string {
 }
 
 func (m *Model) pickerModal() string {
-	w := m.modalWidth()
 	innerW := m.modalInner()
-	var b strings.Builder
 	title := "Select model"
 	if m.pickerPurpose == "cursor_pair" {
 		title = "Pair Cursor planning model"
 	}
-	b.WriteString(m.modalHeader(title, "esc", innerW))
-	b.WriteString("\n\n")
+	var body []string
 
 	// The endpoint row only earns its space once there is somewhere else to go.
 	targets := m.pickerTargets()
@@ -214,10 +216,9 @@ func (m *Model) pickerModal() string {
 		if m.modelsFrom != "" {
 			label = m.modelsFrom
 		}
-		b.WriteString(modalMutedStyle.Render("Endpoint  ") +
-			modalAccentStyle.Render("‹ "+truncatePlain(label, max(innerW-24, 8))+" › ") +
+		body = append(body, modalMutedStyle.Render("Endpoint  ")+
+			modalAccentStyle.Render("‹ "+truncatePlain(label, max(innerW-24, 8))+" › ")+
 			modalMutedStyle.Render(fmt.Sprintf("←→  %d/%d", m.pickerTarget+1, len(targets))))
-		b.WriteString("\n")
 	}
 
 	endpoint, _ := m.pickerHost()
@@ -230,24 +231,18 @@ func (m *Model) pickerModal() string {
 		}
 		host = "on " + host
 	}
-	b.WriteString(modalMutedStyle.Render(truncatePlain(host, innerW)))
-	b.WriteString("\n\n")
+	body = append(body, modalMutedStyle.Render(truncatePlain(host, innerW)), "")
 
 	// Pull-in-progress view takes over the modal body.
 	if m.pulling {
-		b.WriteString(modalAccentStyle.Render(truncatePlain("Pulling "+m.pullName, innerW)))
-		b.WriteString("\n\n")
-		b.WriteString(modalMutedStyle.Render(truncatePlain(m.pullStatus, innerW)))
-		b.WriteString("\n")
+		body = append(body,
+			modalAccentStyle.Render(ansi.Wrap("Pulling "+m.pullName, innerW, "")), "",
+			modalMutedStyle.Render(truncatePlain(m.pullStatus, innerW)))
 		if m.pullTotal > 0 {
-			b.WriteString(renderProgressBar(m.pullCompleted, m.pullTotal, innerW-2))
-			b.WriteString("\n")
-			b.WriteString(modalMutedStyle.Render(fmt.Sprintf("%s / %s", humanBytes(m.pullCompleted), humanBytes(m.pullTotal))))
-			b.WriteString("\n")
+			body = append(body, renderProgressBar(m.pullCompleted, m.pullTotal, innerW-5),
+				modalMutedStyle.Render(fmt.Sprintf("%s / %s", humanBytes(m.pullCompleted), humanBytes(m.pullTotal))))
 		}
-		b.WriteString("\n")
-		b.WriteString(modalMutedStyle.Render("esc ") + modalBodyStyle.Render("cancel"))
-		return modalStyle.Width(w).Render(b.String())
+		return m.modalFrame(title, "esc", body, -1, modalKeys(innerW, "esc", "cancel"))
 	}
 
 	// Browsing to an endpoint that is down must say so — otherwise the list just
@@ -257,30 +252,26 @@ func (m *Model) pickerModal() string {
 		if m.statusErr {
 			style = modalErrorStyle
 		}
-		b.WriteString(style.Render(truncatePlain(m.statusMsg, innerW)))
-		b.WriteString("\n\n")
+		body = append(body, style.Render(ansi.Wrap(stripControl(m.statusMsg), innerW, "")), "")
 	}
 
 	if m.pullErr != "" {
-		b.WriteString(modalErrorStyle.Render(truncatePlain("pull failed: "+m.pullErr, innerW)))
-		b.WriteString("\n")
+		body = append(body, modalErrorStyle.Render(ansi.Wrap(stripControl("pull failed: "+m.pullErr), innerW, "")))
 		if hint := pullErrorHint(m.cfg.Host, m.pullErr); hint != "" {
-			b.WriteString(modalMutedStyle.Render(ansi.Wordwrap(hint, innerW, " -")))
-			b.WriteString("\n")
+			body = append(body, modalMutedStyle.Render(ansi.Wordwrap(hint, innerW, " -")))
 		}
-		b.WriteString("\n")
+		body = append(body, "")
 	}
 
+	focus := -1
 	if len(m.models) == 0 {
 		empty := "no models installed — press p to pull one"
 		if m.modelsFrom != "" {
 			empty = "no models listed by " + m.modelsFrom
 		}
-		b.WriteString(modalMutedStyle.Render(truncatePlain(empty, innerW)))
-		b.WriteString("\n")
+		body = append(body, modalMutedStyle.Render(ansi.Wrap(empty, innerW, "")))
 	} else {
-		b.WriteString(modalAccentStyle.Render("Available"))
-		b.WriteString("\n")
+		body = append(body, modalAccentStyle.Render("Available"))
 		view := pickerWindow(len(m.models), m.picker, 8)
 		for i := view.start; i < view.end; i++ {
 			name := m.models[i]
@@ -294,57 +285,47 @@ func (m *Model) pickerModal() string {
 			if spec == m.cfg.Model {
 				marker = modalAccentStyle.Render(" •")
 			}
-			row := truncatePlain(name, innerW-4)
 			if i == m.picker {
-				line := modalSelectStyle.Render(padCell(" "+row+" ", innerW-2))
-				b.WriteString(marker + line)
-			} else {
-				b.WriteString(marker + " " + modalBodyStyle.Render(padCell(row, innerW-3)))
+				focus = len(body)
+				// The highlighted tag is spelled out: quantization and size sit
+				// at the end of it, which is exactly what truncation removes.
+				tag := strings.ReplaceAll(ansi.Hardwrap(name, max(innerW-4, 1), true), "\n", "\n ")
+				body = append(body, lipgloss.JoinHorizontal(lipgloss.Top, marker,
+					modalSelectStyle.Width(max(innerW-2, 1)).Render(" "+tag)))
+				continue
 			}
-			b.WriteString("\n")
+			body = append(body, marker+" "+modalBodyStyle.Render(truncatePlain(name, innerW-4)))
 		}
 		if view.start > 0 || view.end < len(m.models) {
-			b.WriteString(modalMutedStyle.Render(fmt.Sprintf("   %d / %d", m.picker+1, len(m.models))))
-			b.WriteString("\n")
+			body = append(body, modalMutedStyle.Render(fmt.Sprintf("   %d / %d", m.picker+1, len(m.models))))
 		}
 	}
 
 	// Name-entry view for pulling a new model.
 	if m.pullInput.Focused() {
-		m.pullInput.SetWidth(innerW - 8)
-		b.WriteString("\n")
-		b.WriteString(modalAccentStyle.Render("Pull a model"))
-		b.WriteString("\n")
-		b.WriteString(m.pullInput.View())
-		b.WriteString("\n")
+		m.pullInput.SetWidth(max(innerW-lipgloss.Width(m.pullInput.Prompt)-1, 1))
 		guide := "Use the exact tag from ollama.com — cloud models need the -cloud suffix (e.g. gpt-oss:120b-cloud)."
 		if strings.Contains(strings.ToLower(m.cfg.Host), "ollama.com") {
 			guide = "Heads up: pulling needs your local daemon (http://localhost:11434), not ollama.com. Cloud models register through the daemon after `ollama signin`."
 		}
-		b.WriteString(modalMutedStyle.Render(ansi.Wordwrap(guide, innerW, " -")))
-		b.WriteString("\n\n")
-		hint := modalMutedStyle.Render("enter ") + modalBodyStyle.Render("pull") +
-			modalMutedStyle.Render("   esc ") + modalBodyStyle.Render("cancel")
-		b.WriteString(hint)
-		return modalStyle.Width(w).Render(b.String())
+		body = append(body, "", modalAccentStyle.Render("Pull a model"))
+		focus = len(body)
+		body = append(body, m.pullInput.View(), modalMutedStyle.Render(ansi.Wordwrap(guide, innerW, " -")))
+		return m.modalFrame(title, "esc", body, focus, modalKeys(innerW, "enter", "pull", "esc", "cancel"))
 	}
 
-	b.WriteString("\n")
 	enterAction := "chat"
 	if m.pickerPurpose == "cursor_pair" {
 		enterAction = "save pair"
 	}
-	hint := modalMutedStyle.Render("↑↓ ") + modalBodyStyle.Render("select") +
-		modalMutedStyle.Render("   enter ") + modalBodyStyle.Render(enterAction) +
-		modalMutedStyle.Render("   r ") + modalBodyStyle.Render("refresh")
+	keys := []string{"↑↓", "select", "enter", enterAction, "r", "refresh"}
 	if m.pickerPurpose != "cursor_pair" && m.modelsFrom == "" {
 		if cursor := m.cursorPlanProvider(); cursor != "" {
-			hint += modalMutedStyle.Render("   c ") + modalBodyStyle.Render("pair Cursor plan")
+			keys = append(keys, "c", "pair Cursor plan")
 		}
-		hint += modalMutedStyle.Render("   p ") + modalBodyStyle.Render("pull")
+		keys = append(keys, "p", "pull")
 	}
-	b.WriteString(hint)
-	return modalStyle.Width(w).Render(b.String())
+	return m.modalFrame(title, "esc", body, focus, modalKeys(innerW, append(keys, "esc", "close")...))
 }
 
 // jobRow is one row in the /jobs modal: a background shell job
@@ -398,16 +379,12 @@ func (m *Model) jobRows() []jobRow {
 // jobsModal lists background shell and sub-agent jobs, mirroring the model
 // picker's scrollable-list chrome.
 func (m *Model) jobsModal() string {
-	w := m.modalWidth()
 	innerW := m.modalInner()
-	var b strings.Builder
-	b.WriteString(m.modalHeader("Background jobs", "esc", innerW))
-	b.WriteString("\n\n")
-
+	var body []string
+	focus := -1
 	rows := m.jobRows()
 	if len(rows) == 0 {
-		b.WriteString(modalMutedStyle.Render(truncatePlain("no background jobs — run_shell background jobs and sub-agents show up here", innerW)))
-		b.WriteString("\n")
+		body = append(body, modalMutedStyle.Render(ansi.Wrap("no background jobs — run_shell background jobs and sub-agents show up here", innerW, "")))
 	} else {
 		if m.jobsCursor >= len(rows) {
 			m.jobsCursor = len(rows) - 1
@@ -419,26 +396,23 @@ func (m *Model) jobsModal() string {
 			if r.shell {
 				kind = "shell"
 			}
-			row := truncatePlain(fmt.Sprintf("#%-3d %-5s %-24s %s", r.id, kind, r.status, r.text), innerW-4)
 			if i == m.jobsCursor {
-				b.WriteString("  " + modalSelectStyle.Render(padCell(" "+row+" ", innerW-2)))
-			} else {
-				b.WriteString("   " + modalBodyStyle.Render(padCell(row, innerW-3)))
+				focus = len(body)
+				// The selected job gets a second line, so what x would kill is
+				// readable even when the list truncates it.
+				head := truncatePlain(fmt.Sprintf("#%-3d %-5s %s", r.id, kind, r.status), innerW-4)
+				body = append(body, "  "+modalSelectStyle.Render(padCell(" "+head+" ", innerW-2)),
+					"     "+modalMutedStyle.Render(truncatePlain(r.text, innerW-5)))
+				continue
 			}
-			b.WriteString("\n")
+			body = append(body, "   "+modalBodyStyle.Render(truncatePlain(fmt.Sprintf("#%-3d %-5s %-24s %s", r.id, kind, r.status, r.text), innerW-4)))
 		}
 		if view.start > 0 || view.end < len(rows) {
-			b.WriteString(modalMutedStyle.Render(fmt.Sprintf("   %d / %d", m.jobsCursor+1, len(rows))))
-			b.WriteString("\n")
+			body = append(body, modalMutedStyle.Render(fmt.Sprintf("   %d / %d", m.jobsCursor+1, len(rows))))
 		}
 	}
-
-	b.WriteString("\n")
-	b.WriteString(modalMutedStyle.Render("↑↓ ") + modalBodyStyle.Render("select") +
-		modalMutedStyle.Render("   x/d ") + modalBodyStyle.Render("kill") +
-		modalMutedStyle.Render("   r ") + modalBodyStyle.Render("refresh") +
-		modalMutedStyle.Render("   esc ") + modalBodyStyle.Render("close"))
-	return modalStyle.Width(w).Render(b.String())
+	return m.modalFrame("Background jobs", "esc", body, focus,
+		modalKeys(innerW, "↑↓", "select", "x/d", "kill", "r", "refresh", "esc", "close"))
 }
 
 // pullErrorHint maps the common /api/pull failure modes to actionable guidance,
@@ -474,24 +448,15 @@ func humanBytes(n int64) string {
 	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
-// renderProgressBar draws a [#####-----] bar of the given total width.
+// renderProgressBar draws a gauge of the given width followed by a percentage
+// (5 more columns).
 func renderProgressBar(completed, total int64, width int) string {
-	if width < 4 {
-		width = 4
-	}
-	inner := width - 2
 	frac := 0.0
 	if total > 0 {
-		frac = float64(completed) / float64(total)
+		frac = min(max(float64(completed)/float64(total), 0), 1)
 	}
-	if frac < 0 {
-		frac = 0
-	} else if frac > 1 {
-		frac = 1
-	}
-	filled := int(frac * float64(inner))
-	bar := "[" + strings.Repeat("#", filled) + strings.Repeat("-", inner-filled) + "]"
-	return modalAccentStyle.Render(bar) + modalMutedStyle.Render(fmt.Sprintf(" %3.0f%%", frac*100))
+	done, left := gauge(frac, max(width, 4))
+	return modalAccentStyle.Render(done) + modalMutedStyle.Render(left+fmt.Sprintf(" %3.0f%%", frac*100))
 }
 
 func (m *Model) helpModal() string {
@@ -502,7 +467,14 @@ func (m *Model) helpModal() string {
 	if !(m.helpViewport.AtTop() && m.helpViewport.AtBottom()) {
 		scroll = fmt.Sprintf(" · %d%%", int(m.helpViewport.ScrollPercent()*100))
 	}
-	hint := modalMutedStyle.Render("↑/↓ · pgup/pgdn scroll · esc close" + scroll)
+	keys := "↑/↓ · pgup/pgdn scroll · esc close"
+	if lipgloss.Width(keys+scroll) > innerW {
+		keys = "↑/↓ · pgup/pgdn"
+	}
+	if lipgloss.Width(keys+scroll) > innerW {
+		keys = "↑/↓"
+	}
+	hint := modalMutedStyle.Render(keys + scroll)
 	return modalStyle.Width(w).Render(header + "\n" + hint + "\n\n" + m.helpViewport.View())
 }
 
@@ -539,11 +511,15 @@ func (m *Model) helpContent(innerW int) string {
 		{"ctrl+f", "find in the transcript (n/N to step)"},
 		{"ctrl+c", "quit"},
 		{"ctrl+t", "expand/collapse tool calls in transcript"},
+		{"ctrl+o", "full tool results on/off (same as /verbose)"},
 		{"ctrl+s/esc", "stop a streaming response"},
 		{"", ""},
 		{"", "Permission prompts (write mode)"},
 		{"y/enter", "allow this call"},
 		{"a", "allow all calls in this turn"},
+		{"s", "allow the shown rule for this session"},
+		{"A", "always allow the shown rule (saved to config)"},
+		{"↑/↓", "scroll a long request before deciding"},
 		{"n/esc", "deny this call"},
 		{"", ""},
 		{"", "Mouse"},
@@ -554,58 +530,62 @@ func (m *Model) helpContent(innerW int) string {
 
 	var b strings.Builder
 	keyW := 14
+	keyStyle := modalBodyStyle.Foreground(secondaryColor).Bold(true)
 	for _, r := range rows {
 		if r.key == "" && r.desc == "" {
 			b.WriteString("\n")
 			continue
 		}
 		if r.key == "" {
-			b.WriteString(modalAccentStyle.Render(r.desc))
+			b.WriteString(modalAccentStyle.Render(ansi.Wrap(r.desc, max(1, innerW), "")))
+			b.WriteString("\n")
+			continue
+		}
+		if innerW <= keyW+8 || lipgloss.Width(r.key) >= keyW {
+			b.WriteString(keyStyle.Render(ansi.Wrap(r.key, max(1, innerW), "")))
+			b.WriteString("\n")
+			indent := min(2, max(0, innerW-1))
+			wrapped := ansi.Wrap(r.desc, max(1, innerW-indent), "")
+			pad := strings.Repeat(" ", indent)
+			b.WriteString(modalBodyStyle.Render(pad + strings.ReplaceAll(wrapped, "\n", "\n"+pad)))
 			b.WriteString("\n")
 			continue
 		}
 		k := padCell(r.key, keyW)
-		b.WriteString(modalMutedStyle.Render(k))
-		b.WriteString(modalBodyStyle.Render(truncatePlain(r.desc, innerW-keyW)))
+		b.WriteString(keyStyle.Render(k))
+		wrapped := ansi.Wrap(r.desc, max(1, innerW-keyW), "")
+		for i, line := range strings.Split(wrapped, "\n") {
+			if i > 0 {
+				b.WriteString("\n")
+				b.WriteString(strings.Repeat(" ", keyW))
+			}
+			b.WriteString(modalBodyStyle.Render(line))
+		}
 		b.WriteString("\n")
 	}
 	return b.String()
 }
 
 func (m *Model) notesModal() string {
-	w := m.modalWidth()
 	innerW := m.modalInner()
-	var b strings.Builder
-	b.WriteString(m.modalHeader("Session notes", "esc", innerW))
-	b.WriteString("\n\n")
-	notes := m.notes.get()
-	if notes == "" {
-		b.WriteString(modalMutedStyle.Render("(empty)"))
-		b.WriteString("\n")
-		b.WriteString(modalMutedStyle.Render("The model can read/append/replace these via tools."))
+	var body []string
+	if notes := m.notes.get(); notes == "" {
+		body = append(body, modalMutedStyle.Render("(empty)"),
+			modalMutedStyle.Render(ansi.Wrap("The model can read/append/replace these via tools.", innerW, "")))
 	} else {
-		for line := range strings.SplitSeq(notes, "\n") {
-			b.WriteString(modalBodyStyle.Render(truncatePlain(line, innerW)))
-			b.WriteString("\n")
-		}
+		body = append(body, modalBodyStyle.Render(ansi.Wrap(stripControl(notes), innerW, "")))
 	}
-	b.WriteString("\n")
-	b.WriteString(modalMutedStyle.Render("esc ") + modalBodyStyle.Render("close"))
-	return modalStyle.Width(w).Render(b.String())
+	return m.modalFrame("Session notes", "esc", body, -1, modalKeys(innerW, "esc", "close"))
 }
 
 // statsModal reports what the session has cost so far, built from the per-turn
 // records the transcript footers already use.
 func (m *Model) statsModal() string {
-	w := m.modalWidth()
 	innerW := m.modalInner()
-	var b strings.Builder
-	b.WriteString(m.modalHeader("Session stats", "esc", innerW))
-	b.WriteString("\n\n")
-
+	footer := modalKeys(innerW, "esc", "close")
+	var body []string
 	row := func(k, v string) {
-		b.WriteString(modalMutedStyle.Render(padCell(k, 16)) + modalBodyStyle.Render(v))
-		b.WriteString("\n")
+		body = append(body, modalMutedStyle.Render(padCell(k, 16))+modalBodyStyle.Render(v))
 	}
 
 	var total, tools, slowest time.Duration
@@ -618,10 +598,7 @@ func (m *Model) statsModal() string {
 		slowest = max(slowest, r.total)
 	}
 	if turns == 0 {
-		b.WriteString(modalMutedStyle.Render("No completed turns yet."))
-		b.WriteString("\n\n")
-		b.WriteString(modalMutedStyle.Render("esc ") + modalBodyStyle.Render("close"))
-		return modalStyle.Width(w).Render(b.String())
+		return m.modalFrame("Session stats", "esc", []string{modalMutedStyle.Render("No completed turns yet.")}, -1, footer)
 	}
 
 	row("turns", fmt.Sprintf("%d", turns))
@@ -630,17 +607,14 @@ func (m *Model) statsModal() string {
 	row("tools", fmt.Sprintf("%s · %d call%s", shortDuration(tools), calls, plural(calls)))
 	row("slowest turn", shortDuration(slowest))
 	row("average turn", shortDuration(total/time.Duration(turns)))
-	b.WriteString("\n")
+	body = append(body, "")
 	if m.contextLimit > 0 {
 		m.ensureMeasuredRatio()
 		row("context", fmt.Sprintf("%dk / %dk tokens", m.displayTokens()/1000, m.contextLimit/1000))
 	}
 	row("model", m.modelName)
 	row("mode", strings.ToUpper(m.mode.String()))
-
-	b.WriteString("\n")
-	b.WriteString(modalMutedStyle.Render("esc ") + modalBodyStyle.Render("close"))
-	return modalStyle.Width(w).Render(b.String())
+	return m.modalFrame("Session stats", "esc", body, -1, footer)
 }
 
 // diffModal renders the full-screen, scrollable diff viewer (/diff). It uses a
@@ -652,16 +626,24 @@ func (m *Model) diffModal() string {
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(c).
 		Padding(0, 1).
-		Width(m.modalWidth())
-	title := headingStyle.Foreground(c).Render("Diff — last turn")
-	hint := mutedStyle.Render("  ↑/↓ scroll · esc close")
-	return style.Render(title + hint + "\n\n" + m.diffViewport.View())
+		Width(m.diffWidth())
+	title := "Diff — last turn"
+	for _, hint := range []string{"  ↑/↓ scroll · esc close", "  esc"} {
+		if lipgloss.Width(title+hint) <= m.diffWidth()-4 {
+			return style.Render(headingStyle.Foreground(c).Render(title) + mutedStyle.Render(hint) + "\n\n" + m.diffViewport.View())
+		}
+	}
+	return style.Render(headingStyle.Foreground(c).Render(truncatePlain(title, m.diffWidth()-4)) + "\n\n" + m.diffViewport.View())
 }
+
+// diffWidth is the diff viewer's box width. Code wants columns more than prose
+// does, so it takes most of the screen instead of the other modals' 78.
+func (m *Model) diffWidth() int { return max(min(m.width-4, 140), 1) }
 
 // styleDiffLine colorizes one diff preview line on the modal background:
 // additions green, deletions red, everything else muted.
 func styleDiffLine(line string, w int) string {
-	line = truncatePlain(line, w)
+	line = truncatePlain(expandTabs(line), w)
 	switch {
 	case strings.HasPrefix(line, "+"):
 		return modalDiffAdd.Render(line)
@@ -675,26 +657,16 @@ func styleDiffLine(line string, w int) string {
 // routeConfirmModal offers the plan-mode model for a request that scored as
 // planning work. Declining is the default: it costs nothing and stays local.
 func (m *Model) routeConfirmModal() string {
-	w := m.modalWidth()
 	innerW := m.modalInner()
-	target := m.modelForMode(PlanMode)
-
-	var lines []string
-	lines = append(lines,
-		m.modalHeader("This looks like planning work", "n=stay local", innerW),
-		"",
-		modalBodyStyle.Render("Run it in plan mode on")+" "+modalAccentStyle.Render(target)+modalBodyStyle.Render("?"),
-		modalMutedStyle.Render("staying local keeps "+m.modelName+" in "+m.mode.String()+" mode"),
-	)
-	if len(m.routeReasons) > 0 {
-		lines = append(lines, "",
-			modalMutedStyle.Render("matched: "+truncatePlain(strings.Join(m.routeReasons, ", "), innerW-9)))
+	body := []string{
+		modalBodyStyle.Render("Run it in plan mode on") + " " + modalAccentStyle.Render(m.modelForMode(PlanMode)) + modalBodyStyle.Render("?"),
+		modalMutedStyle.Render(ansi.Wrap("staying local keeps "+m.modelName+" in "+m.mode.String()+" mode", innerW, "")),
 	}
-	lines = append(lines, "",
-		modalMutedStyle.Render("y/enter ")+modalBodyStyle.Render("switch to plan   ")+
-			modalMutedStyle.Render("n/esc ")+modalBodyStyle.Render("stay local"))
-
-	return modalStyle.Width(w).Render(strings.Join(lines, "\n"))
+	if len(m.routeReasons) > 0 {
+		body = append(body, "", modalMutedStyle.Render(ansi.Wrap("matched: "+strings.Join(m.routeReasons, ", "), innerW, "")))
+	}
+	return m.modalFrame("This looks like planning work", "n=stay local", body, -1,
+		modalKeys(innerW, "y/enter", "switch to plan", "n/esc", "stay local"))
 }
 
 // questionModal renders an ask_user call as a pick-one list. The options are
@@ -703,14 +675,9 @@ func (m *Model) routeConfirmModal() string {
 // free-text reply it has to parse. A recommended option is marked, and a
 // multi-select question gets checkboxes (space toggles, enter confirms).
 func (m *Model) questionModal() string {
-	w := m.modalWidth()
 	innerW := m.modalInner()
-
-	lines := []string{m.modalHeader("The model is asking", "esc=type instead", innerW), ""}
-	for line := range strings.SplitSeq(ansi.Wrap(m.question.Question, innerW, ""), "\n") {
-		lines = append(lines, modalBodyStyle.Render(line))
-	}
-	lines = append(lines, "")
+	body := []string{modalBodyStyle.Render(ansi.Wrap(stripControl(m.question.Question), innerW, "")), ""}
+	focus := 0
 	for i, opt := range m.question.Options {
 		prefix, suffix := "", ""
 		if m.question.MultiSelect {
@@ -722,177 +689,128 @@ func (m *Model) questionModal() string {
 		if m.question.Recommended != "" && opt == m.question.Recommended {
 			suffix = " (recommended)"
 		}
-		label := prefix + fmt.Sprintf("%d. %s", i+1, truncatePlain(opt, innerW-4-len(prefix)-len(suffix))) + suffix
 		if i == m.questionCursor {
-			lines = append(lines, modalSelectStyle.Render(" "+label+" "))
-			continue
+			focus = len(body)
 		}
-		lines = append(lines, modalBodyStyle.Render("  "+label))
+		body = append(body, modalOption(prefix+fmt.Sprintf("%d. ", i+1), stripControl(opt)+suffix, i == m.questionCursor, innerW))
 	}
-	custom := fmt.Sprintf("%d. Type a different answer…", len(m.question.Options)+1)
-	if m.questionCursor == len(m.question.Options) {
-		lines = append(lines, modalSelectStyle.Render(" "+custom+" "))
-	} else {
-		lines = append(lines, modalBodyStyle.Render("  "+custom))
+	last := len(m.question.Options)
+	if m.questionCursor == last {
+		focus = len(body)
 	}
-	if m.question.MultiSelect {
-		lines = append(lines, "",
-			modalMutedStyle.Render("↑/↓ ")+modalBodyStyle.Render("move   ")+
-				modalMutedStyle.Render("space ")+modalBodyStyle.Render("toggle   ")+
-				modalMutedStyle.Render("enter ")+modalBodyStyle.Render("confirm   ")+
-				modalMutedStyle.Render("type/esc ")+modalBodyStyle.Render("own answer"))
-	} else {
-		lines = append(lines, "",
-			modalMutedStyle.Render("↑/↓ ")+modalBodyStyle.Render("move   ")+
-				modalMutedStyle.Render("1-9 ")+modalBodyStyle.Render("pick   ")+
-				modalMutedStyle.Render("type/esc ")+modalBodyStyle.Render("own answer"))
-	}
+	body = append(body, modalOption(fmt.Sprintf("%d. ", last+1), "Type a different answer…", m.questionCursor == last, innerW))
 
-	return modalStyle.Width(w).Render(strings.Join(lines, "\n"))
+	keys := []string{"↑/↓", "move", "1-9", "pick", "type/esc", "own answer"}
+	if m.question.MultiSelect {
+		keys = []string{"↑/↓", "move", "space", "toggle", "enter", "confirm", "type/esc", "own answer"}
+	}
+	return m.modalFrame("The model is asking", "esc=type instead", body, focus, modalKeys(innerW, keys...))
+}
+
+// modalOption renders one numbered choice. Long labels wrap under their own
+// text: a choice cut off at "Wrap on word boundaries and..." can't be made.
+func modalOption(number, label string, selected bool, innerW int) string {
+	indent := strings.Repeat(" ", lipgloss.Width(number)+2)
+	text := "  " + number + strings.ReplaceAll(
+		ansi.Wrap(label, max(innerW-len(indent)-1, 1), ""), "\n", "\n"+indent)
+	if selected {
+		return modalSelectStyle.Render("›" + text[1:])
+	}
+	return modalBodyStyle.Render(text)
 }
 
 // loopGuardModal asks the human to call a detected doom loop: end the turn,
 // let the agent keep going, or take the looping tool away. The turn is parked
 // behind it — no stream runs until a choice lands.
 func (m *Model) loopGuardModal() string {
-	w := m.modalWidth()
 	innerW := m.modalInner()
-
-	lines := []string{m.modalHeader("Agent appears stuck", "esc=stop turn", innerW), ""}
 	reason := ""
 	options := []string{"Stop turn", "Continue anyway"}
 	if m.loopEscalation != nil {
 		reason = m.loopEscalation.reason()
 		options = loopEscalationOptions(m.loopEscalation)
 	}
-	for line := range strings.SplitSeq(ansi.Wrap(reason, innerW, ""), "\n") {
-		lines = append(lines, modalBodyStyle.Render(line))
-	}
-	lines = append(lines, "")
+	body := []string{modalBodyStyle.Render(ansi.Wrap(reason, innerW, "")), ""}
+	focus := len(body) + m.loopGuardCursor
 	for i, opt := range options {
-		label := fmt.Sprintf("%d. %s", i+1, truncatePlain(opt, innerW-4))
-		if i == m.loopGuardCursor {
-			lines = append(lines, modalSelectStyle.Render(" "+label+" "))
-			continue
-		}
-		lines = append(lines, modalBodyStyle.Render("  "+label))
+		body = append(body, modalOption(fmt.Sprintf("%d. ", i+1), opt, i == m.loopGuardCursor, innerW))
 	}
-	lines = append(lines, "",
-		modalMutedStyle.Render("↑/↓ ")+modalBodyStyle.Render("move   ")+
-			modalMutedStyle.Render("1-9 ")+modalBodyStyle.Render("pick   ")+
-			modalMutedStyle.Render("enter ")+modalBodyStyle.Render("choose   ")+
-			modalMutedStyle.Render("esc ")+modalBodyStyle.Render("stop turn"))
-
-	return modalStyle.Width(w).Render(strings.Join(lines, "\n"))
+	return m.modalFrame("Agent appears stuck", "esc=stop turn", body, focus,
+		modalKeys(innerW, "↑/↓", "move", "1-9", "pick", "enter", "choose", "esc", "stop turn"))
 }
 
 func (m *Model) permissionModal() string {
-	w := m.modalWidth()
 	innerW := m.modalInner()
-
-	// Content must fit within m.height-4 (border 2 + vertical padding 2). This
-	// used to floor at 8 lines, which on a short terminal deliberately overflowed
-	// the screen — on the one modal you have to read before approving anything.
-	maxLines := max(m.height-4, 1)
-
-	var headerSection []string
-	headerSection = append(headerSection, m.modalHeader("Tool wants to run", "n=deny", innerW))
-	headerSection = append(headerSection, "")
-
+	const title, hint = "Tool wants to run", "n=deny"
 	if m.pending == nil || m.pending.index >= len(m.pending.calls) {
-		headerSection = append(headerSection, modalMutedStyle.Render("(no pending call)"))
-		return modalStyle.Width(w).Render(strings.Join(headerSection, "\n"))
+		return m.modalFrame(title, hint, []string{modalMutedStyle.Render("(no pending call)")}, -1, modalKeys(innerW, "esc", "close"))
 	}
-
 	call := m.pending.calls[m.pending.index]
-	headerSection = append(headerSection, modalAccentStyle.Render(call.Function.Name))
-	headerSection = append(headerSection, "")
 
-	var footerSection []string
-	footerSection = append(footerSection, "")
-	footerSection = append(footerSection, modalMutedStyle.Render("y/enter ")+modalBodyStyle.Render("allow once   ")+
-		modalMutedStyle.Render("a ")+modalBodyStyle.Render("allow all in this turn   ")+
-		modalMutedStyle.Render("n/esc ")+modalBodyStyle.Render("deny"))
 	// Name the exact rule shift+A would write. "Always allow" is a permanent
 	// widening of the safety boundary, so it should never be a mystery key.
-	if rule, ok := tools.ScopedPermissionRuleFor(call); ok {
-		footerSection = append(footerSection, modalMutedStyle.Render("s ")+
-			modalBodyStyle.Render("allow for this session ")+
-			modalAccentStyle.Render(rule.String())+
-			modalMutedStyle.Render("   A ")+
-			modalBodyStyle.Render("always (saves it to config)"))
+	rule, scoped := tools.ScopedPermissionRuleFor(call)
+	ruleText := modalMutedStyle.Render("rule ") +
+		modalAccentStyle.Render(ansi.Wrap(stripControl(rule.String()), max(innerW-5, 1), ""))
+	footer := modalKeys(innerW, "y/enter", "allow once", "a", "allow all in this turn", "n/esc", "deny") + "\n"
+	if scoped {
+		footer += ruleText + "\n" + modalKeys(innerW, "s", "allow rule for this session", "A", "always (saves it to config)")
 	} else {
-		footerSection = append(footerSection, modalMutedStyle.Render("s / A ")+
-			modalBodyStyle.Render("allow once only — this command is too complex to scope into a reusable rule"))
+		footer += modalKeys(innerW, "s / A", "allow once only — this command is too complex to scope into a reusable rule")
 	}
 
-	// How many lines are left for arguments and preview?
-	usedLines := len(headerSection) + len(footerSection) + 2
-	availableLines := max(maxLines-usedLines,
-		// absolute minimum for args/preview
-		2)
-
-	var middleSection []string
-	args := formatToolArgs(call.Function.Arguments, innerW)
-
-	// Append arguments line-by-line, truncating if they exceed availableLines
-	for i, line := range args {
-		if len(middleSection) >= availableLines-1 && i < len(args)-1 {
-			middleSection = append(middleSection, modalMutedStyle.Render(fmt.Sprintf("... (%d more lines of arguments)", len(args)-i)))
-			break
+	// The diff below already shows what an edit changes, so its arguments stay
+	// one line each; anything else has no other place to be read in full.
+	isDiff := diffPreviewTools[call.Function.Name]
+	args := formatToolArgs(call.Function.Arguments, innerW, !isDiff)
+	body := []string{modalAccentStyle.Render(truncatePlain(stripControl(call.Function.Name), innerW)), ""}
+	// On a tiny screen the hints would leave no room for the call itself. Shorten
+	// them and let the rule scroll with the body.
+	if m.height > 0 && lipgloss.Height(footer) > max(m.height/3, 3) {
+		keys := []string{"y", "once", "a", "turn", "n", "deny"}
+		if scoped {
+			body = append(body, ruleText)
+			keys = append(keys, "s", "session", "A", "always")
 		}
-		middleSection = append(middleSection, modalBodyStyle.Render(line))
+		footer = modalKeys(innerW, keys...)
 	}
-
-	// If there's still room, add the preview
-	remainingForPreview := availableLines - len(middleSection)
-	if m.pending.preview != "" && remainingForPreview > 2 {
-		middleSection = append(middleSection, "")
-		middleSection = append(middleSection, modalMutedStyle.Render("Preview:"))
-		remainingForPreview -= 2
-
-		previewLines := strings.Split(m.pending.preview, "\n")
-		isDiff := diffPreviewTools[call.Function.Name]
-		for i, line := range previewLines {
-			if len(middleSection) >= availableLines-1 && i < len(previewLines)-1 {
-				middleSection = append(middleSection, modalMutedStyle.Render(fmt.Sprintf("... (%d more lines of preview)", len(previewLines)-i)))
-				break
-			}
+	for _, line := range args {
+		body = append(body, modalBodyStyle.Render(line))
+	}
+	if m.pending.preview != "" {
+		body = append(body, "", modalMutedStyle.Render("Preview:"))
+		for line := range strings.SplitSeq(stripControl(m.pending.preview), "\n") {
 			if isDiff {
-				middleSection = append(middleSection, styleDiffLine(line, innerW))
+				body = append(body, styleDiffLine(line, innerW))
 			} else {
-				middleSection = append(middleSection, modalMutedStyle.Render(truncatePlain(line, innerW)))
+				body = append(body, modalMutedStyle.Render(ansi.Wrap(expandTabs(line), innerW, "")))
 			}
 		}
 	}
-
-	// Build the final modal string
-	var b strings.Builder
-	for _, line := range headerSection {
-		b.WriteString(line)
-		b.WriteString("\n")
-	}
-	for _, line := range middleSection {
-		b.WriteString(line)
-		b.WriteString("\n")
-	}
-	for i, line := range footerSection {
-		b.WriteString(line)
-		if i < len(footerSection)-1 {
-			b.WriteString("\n")
-		}
-	}
-
-	return modalStyle.Width(w).Render(b.String())
+	return m.modalFrame(title, hint, body, -1, footer)
 }
 
-func formatToolArgs(raw json.RawMessage, width int) []string {
+// formatToolArgs lists a call's arguments as "key: value" lines no wider than
+// width. With wrap set, long values continue on indented lines instead of being
+// cut: approving a command whose tail is hidden is approving something unread.
+func formatToolArgs(raw json.RawMessage, width int, wrap bool) []string {
 	if len(raw) == 0 {
 		return []string{"(no args)"}
 	}
+	fit := func(line string) []string {
+		line = expandTabs(stripControl(line))
+		if !wrap {
+			return []string{truncatePlain(line, width)}
+		}
+		lines := strings.Split(ansi.Wrap(line, max(width-2, 1), ""), "\n")
+		for i := 1; i < len(lines); i++ {
+			lines[i] = "  " + lines[i]
+		}
+		return lines
+	}
 	var obj map[string]any
 	if err := json.Unmarshal(raw, &obj); err != nil {
-		return []string{truncatePlain(string(raw), width)}
+		return fit(strings.ReplaceAll(string(raw), "\n", "⏎ "))
 	}
 	keys := make([]string, 0, len(obj))
 	for k := range obj {
@@ -905,12 +823,7 @@ func formatToolArgs(raw json.RawMessage, width int) []string {
 		if s, ok := obj[k].(string); ok {
 			val = s
 		}
-		val = strings.ReplaceAll(val, "\n", "⏎ ")
-		line := fmt.Sprintf("%s: %s", k, val)
-		if lipgloss.Width(line) > width {
-			line = truncatePlain(line, width)
-		}
-		out = append(out, line)
+		out = append(out, fit(k+": "+strings.ReplaceAll(val, "\n", "⏎ "))...)
 	}
 	return out
 }
